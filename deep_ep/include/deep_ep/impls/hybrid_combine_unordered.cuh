@@ -32,6 +32,9 @@ struct CombineChunks {
     __device__ __forceinline__ static int size_at(const int& slot) {
         return slot < kNumSmall * kSmall ? kSmall : kSize;
     }
+    __device__ __forceinline__ static bool is_end(const int& n) {
+        return n <= kNumSmall * kSmall ? n % kSmall == 0 : (n - kNumSmall * kSmall) % kSize == 0;
+    }
     __device__ __forceinline__ static int num(const int& n) {
         return n <= kNumSmall * kSmall ? math::ceil_div(n, kSmall) : kNumSmall + math::ceil_div(n - kNumSmall * kSmall, kSize);
     }
@@ -369,10 +372,10 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
         constexpr int kNumForwardMetadataDims = 2 + kNumTopk * 2;
         token_metadata_at_forward += channel_idx * ((kNumScaleoutRanks * kNumMaxTokensPerChannel + 1) * kNumForwardMetadataDims);
 
-        // Publish slots `[0, num_slots)` of a remote stream once its TMA stores are complete
+        // Publish slots `[0, num_slots)` of a remote stream once its TMA stores are complete, at chunk ends only
         // NOTES: called by one lane, after it waited for its stores
         const auto publish = [&](const int& dst, const int& num_slots) {
-            if (dst != scaleout_rank_idx) {
+            if (dst != scaleout_rank_idx and (CombineChunks::is_end(num_slots) or (num_slots & kCombineStreamDoneBit))) {
                 __threadfence();
                 ptx::st_release_cta(stream_slots + dst, num_slots);
             }
