@@ -201,14 +201,6 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
                                  kNumSMs, kNumThreads, kNumQPs, kNumTimeoutCycles, comm::kHybridCombineTag0, false, true, true>(
         gin, workspace_layout, scaleout_rank_idx, scaleup_rank_idx, sm_idx, thread_idx);
 
-    // Adjust register count at certain cases
-    // TODO: support more cases, or try to make channel count more aligned
-    const bool kAdjustRegisters = (kNumChannelsPerSM == 4 or kNumChannelsPerSM == 8) and not kUseExpandedLayout;
-    constexpr int kNumRegistersForScaleupWarps = 40;
-    constexpr int kNumRegistersForWarpPair = (kNumChannelsPerSM == 8) ? 192 : 256;
-    constexpr int kNumRegistersForForwardWarps =
-        kNumRegistersForWarpPair - kNumRegistersForScaleupWarps;
-
     // Each data warp rebuilds its TMA buffer handle after the role split instead of keeping the pre-split
     // one live. As a kernel-wide value it is the register ptxas spills first when the forward warp's ring
     // wait adds a loop-carried value, and its reloads land on the per-token TMA paths of both data warps.
@@ -225,10 +217,6 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
         const auto channel_idx = sm_idx * kNumChannelsPerSM + warp_idx;
         const auto tma_buffer = rebuild_tma_buffer();
         const auto mbarrier_ptr = tma_buffer.get_mbarrier_ptr();
-
-        // Adjust registers
-        if constexpr (kAdjustRegisters)
-            ptx::warpgroup_reg_dealloc<kNumRegistersForScaleupWarps>();
 
         // Shift into the right buffer if using rank layout
         if constexpr (kUseScaleupRankLayout)
@@ -477,10 +465,6 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
         const auto channel_idx = sm_idx * kNumChannelsPerSM + forward_warp_idx;
         const auto tma_buffer = rebuild_tma_buffer();
         const auto mbarrier_ptr = tma_buffer.get_mbarrier_ptr();
-
-        // Adjust registers
-        if constexpr (kAdjustRegisters)
-            ptx::warpgroup_reg_alloc<kNumRegistersForForwardWarps>();
 
         constexpr int kNumSlotsPerChannel = kNumMaxTokensPerChannel * (kAllowMultipleReduction ? 1 : kNumTopk);
         scaleout_send_buffer = scaleout_send_buffer.get_channel_buffer<kNumSlotsPerChannel>(channel_idx);
@@ -731,7 +715,7 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
                 );
 
                 // Do reduce
-                constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, kAdjustRegisters ? 8 : 4>();
+                constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, 4>();
                 combine_reduce<kHiddenVec, kUnrollFactor, math::constexpr_ceil_div(kNumTopk, kNumScaleoutRanks)>(
                     lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()),
                     /* Get source base */ [=](const int& slot_idx) {
@@ -875,15 +859,14 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
             const auto [rail_qp, mapped_mode] =
                 comm::unordered::get_qp_mode<kNumSMs, kNumQPs, kNumChannelsPerSM, true>(sm_idx, 0);
             // This lane is the only poster on a QP this SM owns (CTA in the mapping), so the
-            // handle can be thread-exclusive where the NCCL implements the thread-exclusive Put;
-            // otherwise, and on a QP shared across SMs, it keeps the mapped mode.
+            // handle is thread-exclusive; on a QP shared across SMs it keeps the mapped mode.
             //
             // Known gap: the default 13 GIN contexts give each SM its own QP only up to 12 SMs. Above
             // that, unless the caller passes `num_allocated_qps = num_sms + 1`, SMs share QPs and this
             // lane posts every put of the SM on the GPU-shared path, one at a time, which is slower than
             // main (B300, 20 SMs). Megatron never sets `num_allocated_qps`. A default that follows the
             // SM count is a follow-up.
-            const auto rail_mode = mapped_mode == NCCL_GIN_RESOURCE_SHARING_CTA and comm::unordered::kNcclHasThreadPut
+            const auto rail_mode = mapped_mode == NCCL_GIN_RESOURCE_SHARING_CTA
                                  ? NCCL_GIN_RESOURCE_SHARING_THREAD
                                  : mapped_mode;
             handle::NCCLGin rail_ctx(nccl_dev_comm, nccl_window, rail_qp, rail_mode);

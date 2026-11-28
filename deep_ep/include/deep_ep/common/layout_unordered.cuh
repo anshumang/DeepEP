@@ -19,12 +19,9 @@
 
 namespace deep_ep {
 
-// Per-channel shared-memory TMA buffer count for the unordered hybrid dispatch kernel:
-// 1 for the scale-out send warp + 2 for the forward warp (double-buffered
-// loads). The host channel budget and the kernel pool must both use this.
-constexpr int kNumDispatchSendBuffers = 1;
-constexpr int kNumDispatchFwdBuffers = 2;
-constexpr int kNumDispatchBuffersPerChannel = kNumDispatchSendBuffers + kNumDispatchFwdBuffers;
+// TMA buffers per dispatch channel: one for the scale-out send warp, one for the forward warp.
+// The host channel budget and the kernel pool must both use this.
+constexpr int kNumDispatchBuffersPerChannel = 2;
 
 }  // namespace deep_ep
 

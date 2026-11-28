@@ -137,7 +137,6 @@ template <bool kDoCPUSync,
           bool kReuseSlotIndices,
           bool kAllowMultipleReduction,
           bool kDoExpand,
-          bool kDoubleBufferForward,
           int kNumSMs,
           int kNumNotifyWarps, int kNumScaleoutWarps, int kNumForwardWarps,
           int kNumScaleoutRanks, int kNumScaleupRanks,
@@ -229,18 +228,12 @@ hybrid_unordered_dispatch_impl(
     const auto token_layout = layout::TokenLayout(kNumHiddenBytes, kNumSFPacks * sizeof(sf_pack_t), kNumTopk, true);
     const auto scaleout_token_layout = layout::TokenLayoutUnordered(
         kNumHiddenBytes, kNumSFPacks * sizeof(sf_pack_t), kNumTopk, true);
-    constexpr int kNumFwdBuffers = kDoubleBufferForward ? kNumDispatchFwdBuffers : 1;
     const auto tma_pool = layout::BufferLayout<true>(
-        token_layout, kNumScaleoutWarps + kNumFwdBuffers * kNumForwardWarps, 1,
+        token_layout, kNumScaleoutWarps + kNumForwardWarps, 1,
         math::advance_ptr<int>(smem, kNumSmemBytesForNotify));
     const bool is_forward_warp = warp_idx >= kNumNotifyWarps + kNumScaleoutWarps;
     const int fwd_warp_idx = warp_idx - (kNumNotifyWarps + kNumScaleoutWarps);
-    const int tma_pool_base = is_forward_warp
-        ? kNumScaleoutWarps + kNumFwdBuffers * fwd_warp_idx
-        : (warp_idx - kNumNotifyWarps);
-    const auto tma_buffer = tma_pool.get_rank_buffer(tma_pool_base).get_token_buffer(0);
-    const auto tma_buffer_alt = tma_pool.get_rank_buffer(
-        tma_pool_base + (kDoubleBufferForward and is_forward_warp ? 1 : 0)).get_token_buffer(0);
+    const auto tma_buffer = tma_pool.get_rank_buffer(warp_idx - kNumNotifyWarps).get_token_buffer(0);
 
     constexpr int kNumSlotsPerChannel = kNumParts * kBatchSize;
     const auto part_size = [&](const int& part) {
@@ -310,13 +303,8 @@ hybrid_unordered_dispatch_impl(
     // Init TMA for scale-out and forward warps
     ptx::arrival_phase phase = 0;
     const auto mbarrier_ptr = tma_buffer.get_mbarrier_ptr();
-    ptx::arrival_phase phase_alt = 0;
-    const auto mbarrier_ptr_alt = tma_buffer_alt.get_mbarrier_ptr();
-    if (warp_idx >= kNumNotifyWarps and ptx::elect_one_sync()) {
+    if (warp_idx >= kNumNotifyWarps and ptx::elect_one_sync())
         ptx::mbarrier_init_with_fence(mbarrier_ptr, 1);
-        if (kDoubleBufferForward and is_forward_warp)
-            ptx::mbarrier_init_with_fence(mbarrier_ptr_alt, 1);
-    }
     __syncwarp();
 
     // Different warp roles
@@ -973,50 +961,19 @@ hybrid_unordered_dispatch_impl(
             const auto recv_buffer = scaleout_recv_buffer.get_rank_buffer(recv_scaleout_rank_idx);
             const bool is_local = recv_scaleout_rank_idx == scaleout_rank_idx;
 
-            const layout::TokenLayout fwd_bufs[2] = {tma_buffer, tma_buffer_alt};
-            ptx::mbarrier* const fwd_mbs[2] = {mbarrier_ptr, mbarrier_ptr_alt};
-            ptx::arrival_phase* const fwd_phases[2] = {&phase, &phase_alt};
-            const auto issue_fwd_load = [&](const int& b, const int& slot) {
-                const auto tb = recv_buffer.get_token_buffer(slot);
-                if (ptx::elect_one_sync()) {
-                    ptx::tma_load_1d(fwd_bufs[b].get_base_ptr(), tb.get_base_ptr(),
-                                     fwd_mbs[b], token_layout.get_num_bytes<false>());
-                    ptx::mbarrier_arrive_and_set_tx(fwd_mbs[b], token_layout.get_num_bytes<false>());
-                }
-                __syncwarp();
-            };
-
-            if constexpr (kDoubleBufferForward) {
+            for (int slot_idx = start_slot_idx; slot_idx < end_slot_idx; ++ slot_idx) {
+                // Load this slot into the warp's TMA buffer
                 ptx::tma_store_wait();
                 __syncwarp();
-                if (start_slot_idx < end_slot_idx)
-                    issue_fwd_load(0, start_slot_idx);
-            }
-
-            for (int slot_idx = start_slot_idx; slot_idx < end_slot_idx; ++ slot_idx) {
-                const int cur = (slot_idx - start_slot_idx) & 1;
-                const auto& tma_buffer = fwd_bufs[kDoubleBufferForward ? cur : 0];
-
-                if constexpr (kDoubleBufferForward) {
-                    // Wait for this slot's load to complete.
-                    if (ptx::elect_one_sync())
-                        ptx::mbarrier_wait_and_flip_phase(fwd_mbs[cur], *fwd_phases[cur]);
-                    __syncwarp();
-
-                    if (slot_idx + 1 < end_slot_idx) {
-                        ptx::tma_store_wait();
-                        __syncwarp();
-                        issue_fwd_load(cur ^ 1, slot_idx + 1);
-                    }
-                } else {
-                    // Original single-buffer path: load this slot synchronously.
-                    ptx::tma_store_wait();
-                    __syncwarp();
-                    issue_fwd_load(0, slot_idx);
-                    if (ptx::elect_one_sync())
-                        ptx::mbarrier_wait_and_flip_phase(fwd_mbs[0], *fwd_phases[0]);
-                    __syncwarp();
+                if (ptx::elect_one_sync()) {
+                    ptx::tma_load_1d(tma_buffer.get_base_ptr(), recv_buffer.get_token_buffer(slot_idx).get_base_ptr(),
+                                     mbarrier_ptr, token_layout.get_num_bytes<false>());
+                    ptx::mbarrier_arrive_and_set_tx(mbarrier_ptr, token_layout.get_num_bytes<false>());
                 }
+                __syncwarp();
+                if (ptx::elect_one_sync())
+                    ptx::mbarrier_wait_and_flip_phase(mbarrier_ptr, phase);
+                __syncwarp();
 
                 // Read top-k indices
                 EP_STATIC_ASSERT(kNumTopk <= 32, "Too many top-k selections");

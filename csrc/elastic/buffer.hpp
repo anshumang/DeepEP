@@ -913,9 +913,8 @@ public:
                 num_smem_bytes / combine_token_layout.get_num_bytes<true>(),
                 num_channels_per_sm);
             if (nccl_context->use_unordered_hybrid_kernel) {
-                const int dispatch_buffers_per_channel = prefer_overlap_with_compute
-                    ? kNumDispatchSendBuffers + 1
-                    : kNumDispatchBuffersPerChannel;
+                // One send and one forward TMA buffer per channel, with or without compute overlap
+                const int dispatch_buffers_per_channel = kNumDispatchBuffersPerChannel;
                 num_channels_per_sm = std::min<int>(
                     num_channels_per_sm / dispatch_buffers_per_channel, kNumMaxChannelsPerSM);
                 EP_HOST_ASSERT(static_cast<int64_t>(dispatch_buffers_per_channel) * num_channels_per_sm *
@@ -923,8 +922,6 @@ public:
                                    get_num_notify_smem_bytes(nccl_context->num_ranks, num_experts) <=
                                num_smem_bytes and
                                "dispatch TMA pool exceeds the shared-memory budget");
-                if (not prefer_overlap_with_compute)
-                    num_channels_per_sm = std::min<int>(num_channels_per_sm, 4);
                 // `with_notify` is pinned so that a cached dispatch derives the same count as its handle
                 if (num_sms > 0 and nccl_context->gin_config_unordered.gin_indexed_signals_cnt > 0) {
                     if (get_env<int>("EP_BUFFER_DEBUG"))
@@ -1088,7 +1085,6 @@ public:
             unordered_args = {
                 .token_map_at_dispatch = token_map_at_dispatch_ptr,
                 .gin_indexed_signals_cnt = nccl_context->gin_config_unordered.gin_indexed_signals_cnt,
-                .double_buffer_forward = not prefer_overlap_with_compute,
                 .allow_multiple_reduction = allow_multiple_reduction, .do_expand = do_expand};
         }
 
