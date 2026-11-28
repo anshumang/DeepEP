@@ -543,45 +543,11 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
         }
         __syncwarp();
     } else {
-        // Poster: the only thread that posts on the SM's QP. First count the puts the peers send this SM,
-        // which are the chunks of the slots this rank's dispatch assigned to each (channel, peer): the
-        // distinct, non-local entries of `token_map_at_dispatch`
-        int num_expected_puts = 0;
-        #pragma unroll
-        for (int c = 0; c < kNumChannelsPerSM; ++ c) {
-            const int scan_channel_idx = sm_idx * kNumChannelsPerSM + c;
-            int num_slots_per_rank[kNumScaleoutRanks] = {};
-            for (int t = lane_idx; t < kNumMaxTokensPerChannel; t += 32) {
-                const int token_idx = scan_channel_idx + t * kNumChannels;
-                if (token_idx >= num_combined_tokens)
-                    continue;
-                int packed_entries[kNumTopk];
-                #pragma unroll
-                for (int k = 0; k < kNumTopk; ++ k)
-                    packed_entries[k] = __ldg(token_map_at_dispatch + token_idx * kNumTopk + k);
-                #pragma unroll
-                for (int k = 0; k < kNumTopk; ++ k) {
-                    int rank, slot, channel;
-                    unpack_combine_recv_addr(packed_entries[k], rank, slot, channel);
-                    bool is_counted = packed_entries[k] >= 0 and rank != scaleout_rank_idx;
-                    #pragma unroll
-                    for (int prior_k = 0; prior_k < k; ++ prior_k)
-                        is_counted &= packed_entries[prior_k] != packed_entries[k];
-                    if (is_counted)
-                        num_slots_per_rank[rank] += 1;
-                }
-            }
-            #pragma unroll
-            for (int r = 0; r < kNumScaleoutRanks; ++ r)
-                num_expected_puts += CombineChunks::num(ptx::reduce_add(num_slots_per_rank[r]));
-        }
-        __syncwarp();
-
+        // Poster: the only thread that posts on the SM's QP, with a thread-exclusive handle on a QP the SM
+        // owns, the mapped mode on a QP shared by SMs
+        const auto poster = handle::NCCLGin(nccl_dev_comm, nccl_window, qp_idx,
+            sharing_mode == NCCL_GIN_RESOURCE_SHARING_CTA ? NCCL_GIN_RESOURCE_SHARING_THREAD : sharing_mode);
         if (ptx::elect_one_sync()) {
-            // A thread-exclusive handle on a QP the SM owns, the mapped mode on a QP shared by SMs
-            const auto poster = handle::NCCLGin(nccl_dev_comm, nccl_window, qp_idx,
-                sharing_mode == NCCL_GIN_RESOURCE_SHARING_CTA ? NCCL_GIN_RESOURCE_SHARING_THREAD : sharing_mode);
-
             // Sweep the streams and put every complete chunk. A put rings the doorbell only when it is the
             // last of a sweep: one doorbell covers all the peers of the QP.
             int posted_slots[kNumChannelsPerSM * kNumScaleoutRanks] = {};
@@ -626,7 +592,43 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
                            scaleout_rank_idx, scaleup_rank_idx, sm_idx, num_open_streams);
                 return num_open_streams == 0;
             });
+        }
+        __syncwarp();
 
+        // Then count the puts the peers send this SM, which are the chunks of the slots this rank's dispatch
+        // assigned to each (channel, peer): the distinct, non-local entries of `token_map_at_dispatch`
+        int num_expected_puts = 0;
+        #pragma unroll
+        for (int c = 0; c < kNumChannelsPerSM; ++ c) {
+            const int scan_channel_idx = sm_idx * kNumChannelsPerSM + c;
+            int num_slots_per_rank[kNumScaleoutRanks] = {};
+            for (int t = lane_idx; t < kNumMaxTokensPerChannel; t += 32) {
+                const int token_idx = scan_channel_idx + t * kNumChannels;
+                if (token_idx >= num_combined_tokens)
+                    continue;
+                int packed_entries[kNumTopk];
+                #pragma unroll
+                for (int k = 0; k < kNumTopk; ++ k)
+                    packed_entries[k] = __ldg(token_map_at_dispatch + token_idx * kNumTopk + k);
+                #pragma unroll
+                for (int k = 0; k < kNumTopk; ++ k) {
+                    int rank, slot, channel;
+                    unpack_combine_recv_addr(packed_entries[k], rank, slot, channel);
+                    bool is_counted = packed_entries[k] >= 0 and rank != scaleout_rank_idx;
+                    #pragma unroll
+                    for (int prior_k = 0; prior_k < k; ++ prior_k)
+                        is_counted &= packed_entries[prior_k] != packed_entries[k];
+                    if (is_counted)
+                        num_slots_per_rank[rank] += 1;
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < kNumScaleoutRanks; ++ r)
+                num_expected_puts += CombineChunks::num(ptx::reduce_add(num_slots_per_rank[r]));
+        }
+        __syncwarp();
+
+        if (ptx::elect_one_sync()) {
             // Wait for all the puts of the peers
             const auto target = (*poster.gin.getSignalShadowPtr(signal_id) += static_cast<uint64_t>(num_expected_puts));
             comm::timeout_while<kNumTimeoutCycles>([&](const bool& is_last_check) {
