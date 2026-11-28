@@ -17,21 +17,7 @@
 #include <deep_ep/common/layout.cuh>
 #include <deep_ep/common/math.cuh>
 
-namespace deep_ep {
-
-// Per-channel shared-memory TMA buffer count for the unordered hybrid dispatch kernel:
-// 1 for the scale-out send warp + 2 for the forward warp (double-buffered
-// loads). The host channel budget and the kernel pool must both use this.
-constexpr int kNumDispatchSendBuffers = 1;
-constexpr int kNumDispatchFwdBuffers = 2;
-constexpr int kNumDispatchBuffersPerChannel = kNumDispatchSendBuffers + kNumDispatchFwdBuffers;
-
-}  // namespace deep_ep
-
 namespace deep_ep::elastic::layout {
-
-// Maximum number of token parts per scale-out channel in the unordered dispatch
-static constexpr int kNumMaxParts = 64;
 
 // Scale-out token of the unordered hybrid kernels: the regular token layout followed by an
 // 8-byte in-band header, placed after the metadata at the next 8-byte boundary.

@@ -24,9 +24,6 @@ struct UnorderedDispatchExtendedArgs {
     // Allocated indexed-signal budget, spread across tokens: e.g. 10 signals and 20 tokens means each
     // batch can carry 2 tokens
     int gin_indexed_signals_cnt;
-    // Whether to allocate a double buffer for the TMA loads, so that each forward warp can issue two TMA
-    // loads in parallel
-    bool double_buffer_forward;
     // Dictates the `token_map_at_dispatch` slot encoding
     bool allow_multiple_reduction;
     // Expanded dispatch, selects the `token_map_at_dispatch` slot numbering

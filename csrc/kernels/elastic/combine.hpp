@@ -15,7 +15,6 @@
 
 #include <deep_ep/common/compiled.cuh>
 #include <deep_ep/common/exception.cuh>
-#include <deep_ep/impls/proxy_ring_unordered.cuh>
 
 #include "../../jit/compiler.hpp"
 #include "../../jit/launch_runtime.hpp"
@@ -75,11 +74,12 @@ public:
                                     args.num_qps, args.num_timeout_cycles);
         } else {
             header_name = args.unordered.has_value() ? "hybrid_combine_unordered" : "hybrid_combine";
-            func_name = fmt::format("{}<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}{}>",
+            func_name = fmt::format("{}<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}{}>",
                                     args.unordered.has_value() ? "hybrid_unordered_combine_impl" : "hybrid_combine_impl",
                                     args.use_expanded_layout, args.allow_multiple_reduction,
                                     args.launch_args.grid_dim.first,
-                                    args.num_scaleup_warps, args.num_forward_warps,
+                                    args.unordered.has_value() ? fmt::format("{}", args.num_forward_warps)
+                                                               : fmt::format("{}, {}", args.num_scaleup_warps, args.num_forward_warps),
                                     args.num_scaleout_ranks, args.num_scaleup_ranks,
                                     args.hidden,
                                     args.num_max_tokens_per_rank,
@@ -183,15 +183,14 @@ static void* launch_combine(void* x,
             const auto num_data_warps = num_scaleup_warps + num_forward_warps;
             num_warps = num_data_warps + 1;
             EP_HOST_ASSERT(num_warps * 32 <= 1024 and
-                           "combine warp count (scale-up + forward + proxy) exceeds the "
+                           "combine warp count (scale-up + reduce + poster) exceeds the "
                            "1024-thread block limit; use at least num_channels / 15 SMs");
 
-            // TMA buffers and the proxy rings share the dynamic shared memory
+            // TMA buffers and the per-stream slot counters share the dynamic shared memory
             const int64_t tma_smem_bytes = static_cast<int64_t>(num_data_warps) * token_layout.get_num_bytes<true>();
-            const int64_t proxy_ring_bytes = deep_ep::elastic::ProxyRingLayout::get_num_bytes(
-                num_forward_warps, deep_ep::elastic::kProxyRingDepthDefault);
-            EP_HOST_ASSERT(tma_smem_bytes + proxy_ring_bytes <= num_smem_bytes and
-                           "Combine TMA buffers + proxy rings exceed per-block shared memory");
+            const int64_t counter_bytes = static_cast<int64_t>(num_forward_warps) * num_scaleout_ranks * sizeof(int);
+            EP_HOST_ASSERT(tma_smem_bytes + counter_bytes <= num_smem_bytes and
+                           "Combine TMA buffers + slot counters exceed per-block shared memory");
         }
     }
 
