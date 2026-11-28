@@ -591,11 +591,14 @@ hybrid_unordered_dispatch_impl(
         int recv_scaleout_rank_idx = channel_idx % kNumScaleoutRanks;
         uint32_t wip_mask;
         while ((wip_mask = ptx::gather(stored_tail > stored_old_tail or not stored_finished))) {
-            // Pick the next rank with arrived tokens in round-robin, refreshing until one has some
-            uint32_t ready_mask;
+            // Pick the next unfinished rank in round-robin and wait for its tokens. Taking turns, rather than
+            // whichever rank is ready, keeps the local tokens from running ahead of the remote ones in the
+            // forward list, which the combine replays in order.
+            const auto offset = (recv_scaleout_rank_idx + 1) % kNumScaleoutRanks;
+            const auto hi_mask = (wip_mask >> offset) << offset;
+            recv_scaleout_rank_idx = hi_mask ? ptx::ffs(hi_mask) : ptx::ffs(wip_mask);
             comm::timeout_while<kNumTimeoutCycles>([&](const bool& is_last_check) {
-                if ((ready_mask = ptx::gather(stored_tail > stored_old_tail)) != 0 or
-                    ptx::gather(stored_tail > stored_old_tail or not stored_finished) == 0)
+                if (ptx::exchange(static_cast<int>(stored_tail > stored_old_tail or stored_finished), recv_scaleout_rank_idx))
                     return true;
                 refresh();
                 if (is_last_check and lane_idx < kNumScaleoutRanks) {
@@ -607,11 +610,6 @@ hybrid_unordered_dispatch_impl(
                 }
                 return false;
             });
-            if (ready_mask == 0)
-                continue;
-            const auto offset = (recv_scaleout_rank_idx + 1) % kNumScaleoutRanks;
-            const auto hi_mask = (ready_mask >> offset) << offset;
-            recv_scaleout_rank_idx = hi_mask ? ptx::ffs(hi_mask) : ptx::ffs(ready_mask);
 
             // Process up to 16 slots of the rank
             const auto start_slot_idx = ptx::exchange(stored_old_tail, recv_scaleout_rank_idx);
