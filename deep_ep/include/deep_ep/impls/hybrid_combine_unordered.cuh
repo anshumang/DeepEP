@@ -599,7 +599,6 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
                     ring ? 0 : ncclGinOptFlagsAggregateRequests, ncclGin_SignalAdd{signal_id, 1ull});
             };
             comm::timeout_while<kNumTimeoutCycles>([&](const bool& is_last_check) {
-                bool posted_any = false;
                 for (int s = 0; s < kNumChannelsPerSM * kNumScaleoutRanks; ++ s) {
                     int start = posted_slots[s];
                     if (s % kNumScaleoutRanks == scaleout_rank_idx or start < 0)
@@ -610,7 +609,6 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
                     while (start + CombineChunks::size_at(start) <= end or (done and start < end)) {
                         if (pending_stream >= 0)
                             put(false);
-                        posted_any = true;
                         pending_stream = s, pending_start = start;
                         pending_end = start = std::min(start + CombineChunks::size_at(start), end);
                     }
@@ -619,8 +617,6 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
                 }
                 if (pending_stream >= 0)
                     put(true), pending_stream = -1;
-                if (not posted_any)
-                    __nanosleep(128);
                 if (is_last_check)
                     printf("DeepEP combine (post) timeout, scale-out: %d, scale-up: %d, sm: %d, open streams: %d\n",
                            scaleout_rank_idx, scaleup_rank_idx, sm_idx, num_open_streams);
