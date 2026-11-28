@@ -586,7 +586,7 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
                 if (pending_stream >= 0)
                     put(true), pending_stream = -1;
                 if (not posted_any)
-                    __nanosleep(1000);
+                    __nanosleep(128);
                 if (is_last_check)
                     printf("DeepEP combine (post) timeout, scale-out: %d, scale-up: %d, sm: %d, open streams: %d\n",
                            scaleout_rank_idx, scaleup_rank_idx, sm_idx, num_open_streams);
