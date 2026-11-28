@@ -92,14 +92,13 @@ public:
                 args.num_qps, args.num_timeout_cycles);
         } else {
             header_name = "hybrid_dispatch_unordered";
-            func_name = fmt::format("hybrid_unordered_dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
+            func_name = fmt::format("hybrid_unordered_dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
                 args.do_cpu_sync,
                 args.reuse_slot_indices,
                 args.unordered->allow_multiple_reduction,
                 args.unordered->do_expand,
-                args.unordered->double_buffer_forward,
                 args.launch_args.grid_dim.first,
-                args.num_notify_warps, args.num_scaleout_warps, args.num_forward_warps,
+                args.num_notify_warps, args.num_scaleout_warps,
                 args.num_scaleout_ranks, args.num_scaleup_ranks,
                 args.num_hidden_bytes, args.num_sf_packs,
                 args.num_max_tokens_per_rank,

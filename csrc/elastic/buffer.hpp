@@ -18,7 +18,6 @@
 #include <pybind11/functional.h>
 
 #include <deep_ep/common/gin_resource_alloc_unordered.cuh>
-#include <deep_ep/impls/proxy_ring_unordered.cuh>
 #include <deep_ep/common/layout.cuh>
 #include <deep_ep/common/layout_unordered.cuh>
 #include <deep_ep/common/compiled.cuh>
@@ -913,9 +912,8 @@ public:
                 num_smem_bytes / combine_token_layout.get_num_bytes<true>(),
                 num_channels_per_sm);
             if (nccl_context->use_unordered_hybrid_kernel) {
-                const int dispatch_buffers_per_channel = prefer_overlap_with_compute
-                    ? kNumDispatchSendBuffers + 1
-                    : kNumDispatchBuffersPerChannel;
+                // One TMA buffer for the send warp and one for the forward warp of a channel
+                const int dispatch_buffers_per_channel = 2;
                 num_channels_per_sm = std::min<int>(
                     num_channels_per_sm / dispatch_buffers_per_channel, kNumMaxChannelsPerSM);
                 EP_HOST_ASSERT(static_cast<int64_t>(dispatch_buffers_per_channel) * num_channels_per_sm *
@@ -935,12 +933,10 @@ public:
                     if (get_env<int>("EP_BUFFER_DEBUG"))
                         printf("[DEBUG] DeepEP GIN resolved channels per SM: %d\n", num_channels_per_sm);
                 }
-                // The combine proxy rings share the dynamic shared memory with its TMA buffers
+                // The combine's TMA buffers share the dynamic shared memory with its per-stream slot counters
                 while (num_channels_per_sm > 1 and
-                       static_cast<int64_t>(2 * num_channels_per_sm) *
-                               combine_token_layout.get_num_bytes<true, int64_t>() +
-                           elastic::ProxyRingLayout::get_num_bytes(num_channels_per_sm,
-                                                                   elastic::kProxyRingDepthDefault) >
+                       static_cast<int64_t>(2 * num_channels_per_sm) * combine_token_layout.get_num_bytes<true, int64_t>() +
+                           num_channels_per_sm * nccl_context->num_scaleout_ranks * static_cast<int64_t>(sizeof(int)) >
                        num_smem_bytes)
                     -- num_channels_per_sm;
                 EP_HOST_ASSERT(num_channels_per_sm >= 1 and
@@ -1088,7 +1084,6 @@ public:
             unordered_args = {
                 .token_map_at_dispatch = token_map_at_dispatch_ptr,
                 .gin_indexed_signals_cnt = nccl_context->gin_config_unordered.gin_indexed_signals_cnt,
-                .double_buffer_forward = not prefer_overlap_with_compute,
                 .allow_multiple_reduction = allow_multiple_reduction, .do_expand = do_expand};
         }
 
