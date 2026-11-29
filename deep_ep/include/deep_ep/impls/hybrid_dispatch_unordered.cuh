@@ -39,12 +39,14 @@ __device__ __forceinline__ bool unpack_scaleout_header(const int64_t& header, in
 }
 
 // The tokens of one (channel, scale-out peer) pair travel in chunks at fixed slots: a small first
-// chunk, so the peer starts forwarding early, then chunks of a quarter of the channel. One put per
+// chunk, so the peer starts forwarding early, then chunks of a quarter of the channel, or of an
+// eighth with 4 signals per channel (two chunks per signal: a wide channel, few SMs). One put per
 // chunk; the chunk holding the last token carries `more = false` (it may hold no token at all).
-template <int kNumMaxTokensPerChannel>
+template <int kNumMaxTokensPerChannel, int kNumSignalsPerChannel>
 struct DispatchChunks {
-    static constexpr int kSize = math::constexpr_ceil_div(kNumMaxTokensPerChannel, 4) > 4 ?
-                                 math::constexpr_ceil_div(kNumMaxTokensPerChannel, 4) : 4;
+    static constexpr int kNumBody = 2 * kNumSignalsPerChannel > 4 ? 2 * kNumSignalsPerChannel : 4;
+    static constexpr int kSize = math::constexpr_ceil_div(kNumMaxTokensPerChannel, kNumBody) > 4 ?
+                                 math::constexpr_ceil_div(kNumMaxTokensPerChannel, kNumBody) : 4;
     static constexpr int kFirst = kSize / 3 > 1 ? kSize / 3 : 1;
     __device__ __forceinline__ static constexpr int start(const int& j) {
         return j == 0 ? 0 : kFirst + (j - 1) * kSize;
@@ -95,7 +97,7 @@ hybrid_unordered_dispatch_impl(
     void* buffer,
     void* workspace, void* mapped_host_workspace,
     const int scaleout_rank_idx, const int scaleup_rank_idx) {
-    using chunks = DispatchChunks<kNumMaxTokensPerChannel>;
+    using chunks = DispatchChunks<kNumMaxTokensPerChannel, kNumSignalsPerChannel>;
     constexpr int kNumExpertsPerRank = kNumExperts / kNumRanks;
     constexpr int kNumExpertsPerScaleout = kNumExperts / kNumScaleoutRanks;
     EP_STATIC_ASSERT(kNumExperts % kNumScaleupRanks == 0, "Invalid number of experts or ranks");
