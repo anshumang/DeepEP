@@ -83,7 +83,16 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
     EP_STATIC_ASSERT(kNumScaleoutRanks <= 32 and kNumTopk <= 32, "One lane per scale-out peer and per top-k selection");
 
     // The forward list and the linked lists hold two FIFOs, remote tokens from entry 0 up and local ones from `kTop` down
+    // Shape of `token_metadata_at_forward`: `[kNumChannels, kTop + 1, kNumForwardMetadataDims]`
     constexpr int kTop = kNumScaleoutRanks * kNumMaxTokensPerChannel;
+    constexpr int kNumForwardMetadataDims = 2 + kNumTopk * 2;
+
+    // On SM90, a scale-up warp that has sent all its tokens helps the reduce warp of its channel with the local ones
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    constexpr bool kHelpReduce = kAllowMultipleReduction;
+#else
+    constexpr bool kHelpReduce = false;
+#endif
 
     // Combine vector type selection
     using combine_vec_t = typename CombineVecTraits<kNumHiddenBytes>::vec_t;
@@ -144,6 +153,66 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
                                  kNumSMs, kNumThreads, kNumQPs, kNumTimeoutCycles, comm::kHybridCombineTag0, false, true, true>(
         gin, workspace_layout, scaleout_rank_idx, scaleup_rank_idx, sm_idx, thread_idx);
 
+    // The local tokens of a channel: their number, and their positions in the local FIFO, taken from a shared-memory
+    // cursor so that the reduce warp and its helper reduce each once. The cursor is the local stream's unused
+    // `written_slots` word; the helper adds `kCombineStreamDoneBit` to it once it is finished.
+    const auto count_local_tokens = [=](const int* forward_list) {
+        for (int base = 0; ; base += 32) {
+            const int position = base + lane_idx;
+            const auto alive = ptx::gather(position <= kTop and __ldg(forward_list + (kTop - position) * kNumForwardMetadataDims) >= 0);
+            if (alive != 0xffffffffu)
+                return base + __ffs(static_cast<int>(~alive)) - 1;
+        }
+    };
+    const auto take_local_position = [=](int* cursor, const int& num_local) {
+        const int position = __shfl_sync(0xffffffffu, lane_idx == 0 ? atomicAdd(cursor, 1) : 0, 0);
+        return position < num_local ? position : -1;
+    };
+
+    // Reduce a forwarded token over its scale-up peers into the TMA buffer and store it to `dst_ptr`
+    const auto reduce_token = [=](const int& stored_src_scaleup_rank_idx, const int& stored_src_slot_idx,
+                                  const int& src_slot_idx, void* dst_ptr, const auto& wait_buffer_release) {
+        // NOTES: we must do deduplicate and only add once from one rank
+        const auto reduce_valid_mask = ptx::gather(
+            ptx::deduplicate(stored_src_scaleup_rank_idx, lane_idx) and stored_src_scaleup_rank_idx >= 0);
+
+        // Calculate the source buffer index
+        int stored_src_buffer_idx;
+        if constexpr (kUseScaleupRankLayout) {
+            stored_src_buffer_idx = stored_src_scaleup_rank_idx * scaleup_buffer.num_max_tokens_per_rank + stored_src_slot_idx;
+        } else {
+            stored_src_buffer_idx = stored_src_slot_idx == -1 ? -1 : lane_idx * scaleup_buffer.num_max_tokens_per_rank + src_slot_idx;
+        }
+
+        // Reduce, the previous token's store completes before the buffer is overwritten
+        int topk_slot_idx[kNumTokensInScaleupLayout];
+        compute_topk_slots(topk_slot_idx, reduce_valid_mask,
+                           [=](const int& idx) { return ptx::exchange(stored_src_buffer_idx, idx); });
+        constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, 4>();
+        combine_reduce<kHiddenVec, kUnrollFactor, math::constexpr_ceil_div(kNumTopk, kNumScaleoutRanks)>(
+            lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()),
+            /* Get source base */ [=](const int& slot_idx) {
+                return static_cast<combine_vec_t*>(scaleup_buffer.get_token_buffer(slot_idx, true).get_base_ptr());
+            },
+            wait_buffer_release);
+
+        // Merge topk weights
+        // NOTES: the slot indices must follow the master lane
+        stored_src_buffer_idx = ptx::exchange(
+            stored_src_buffer_idx, ptx::get_master_lane_idx(ptx::match(stored_src_scaleup_rank_idx)));
+        if (stored_src_scaleup_rank_idx >= 0) {
+            tma_buffer.get_topk_weights_ptr()[lane_idx] =
+                scaleup_buffer.get_token_buffer(stored_src_buffer_idx, true).get_topk_weights_ptr()[lane_idx];
+        }
+        ptx::tma_store_fence();
+        __syncwarp();
+        if (ptx::elect_one_sync()) {
+            ptx::tma_store_1d(dst_ptr, tma_buffer.get_base_ptr(), token_layout.get_num_bytes<false>());
+            ptx::tma_store_commit();
+        }
+        __syncwarp();
+    };
+
     if (warp_idx < kNumChannelsPerSM) {
         // Scale-up warp: send this rank's tokens of the channel to the forwarding scale-up peers, following their
         // linked lists, and publish per-peer tails
@@ -171,10 +240,12 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
                 #pragma unroll
                 for (int i = 0; i < kNumScaleupRanksPerLane; ++ i) {
                     if (const auto j = i * 32 + lane_idx; i < (kNumScaleupRanksPerLane - 1) or j < kNumScaleupRanks) {
-                        // NOTES: we cannot rewrite a finished slot, if the peer is going to clean it
-                        if (stored_num_tokens_sent[i] != stored_old_num_tokens_sent[i])
-                            ptx::st_release_sys(gin.get_sym_ptr<ncclTeamTagLsa>(tail_ptr, j), stored_num_tokens_sent[i]);
-                        stored_old_num_tokens_sent[i] = stored_num_tokens_sent[i];
+                        // NOTES: we cannot rewrite a finished slot, if the peer is going to clean it. With the
+                        // helper, the last tail carries the done bit and the peer cleans after the helper saw it.
+                        const int tail = stored_num_tokens_sent[i] | (kHelpReduce and finish ? kCombineStreamDoneBit : 0);
+                        if (tail != stored_old_num_tokens_sent[i])
+                            ptx::st_release_sys(gin.get_sym_ptr<ncclTeamTagLsa>(tail_ptr, j), tail);
+                        stored_old_num_tokens_sent[i] = tail;
                     }
                 }
                 update_counter = 0;
@@ -363,6 +434,40 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
 
         // Update for the unissued ones
         update_tails(true);
+
+        // Help the reduce warp with the local tokens, once every scale-up peer has sent all its tokens of the channel
+        if constexpr (kHelpReduce) {
+            const auto forward_list = token_metadata_at_forward + channel_idx * ((kTop + 1) * kNumForwardMetadataDims);
+            int* const cursor = written_slots + warp_idx * kNumScaleoutRanks + scaleout_rank_idx;
+            const auto recv_buffer = scaleout_recv_buffer.get_channel_buffer<kNumSlotsPerChannel>(channel_idx)
+                .get_rank_buffer(scaleout_rank_idx);
+            const int num_local = count_local_tokens(forward_list);
+            comm::timeout_while<kNumTimeoutCycles>([&](const bool& is_last_check) {
+                bool done = true;
+                #pragma unroll
+                for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
+                    if (const auto k = j * 32 + lane_idx; j < (kNumScaleupRanksPerLane - 1) or k < kNumScaleupRanks)
+                        done &= (ptx::ld_acquire_sys(workspace_layout.get_channel_scaleup_tail_ptr(channel_idx, k)) & kCombineStreamDoneBit) != 0;
+                }
+                if (is_last_check and not done)
+                    printf("DeepEP combine (helper wait) timeout, scale-out: %d, scale-up: %d, channel: %d, lane: %d\n",
+                           scaleout_rank_idx, scaleup_rank_idx, channel_idx, lane_idx);
+                return ptx::all(done);
+            });
+            for (int position; (position = take_local_position(cursor, num_local)) >= 0; ) {
+                const auto entry = forward_list + (kTop - position) * kNumForwardMetadataDims;
+                reduce_token(lane_idx < kNumTopk ? __ldg(entry + 2 + lane_idx) : -1,
+                             lane_idx < kNumTopk ? __ldg(entry + 2 + kNumTopk + lane_idx) : -1,
+                             scaleout_rank_idx * kNumMaxTokensPerRank + __ldg(entry) % kNumMaxTokensPerRank,
+                             recv_buffer.get_token_buffer(position).get_base_ptr(),
+                             [=]() { ptx::tma_store_wait(); __syncwarp(); });
+            }
+            ptx::tma_store_wait();
+            __syncwarp();
+            if (ptx::elect_one_sync())
+                atomicAdd(cursor, kCombineStreamDoneBit);
+            __syncwarp();
+        }
     } else if (warp_idx < 2 * kNumChannelsPerSM) {
         // Reduce warp: replay the dispatch forward list, reduce each token over its scale-up peers into the
         // send slot of its scale-out peer (the receive slot itself for this rank), and publish the written slots
@@ -373,8 +478,6 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
         scaleout_recv_buffer = scaleout_recv_buffer.get_channel_buffer<kNumSlotsPerChannel>(channel_idx);
         int slot_of_per_channel[kNumScaleoutRanks] = {};
 
-        // Shape of `token_metadata_at_forward`: `[kNumChannels, kTop + 1, kNumForwardMetadataDims]`
-        constexpr int kNumForwardMetadataDims = 2 + kNumTopk * 2;
         token_metadata_at_forward += channel_idx * ((kTop + 1) * kNumForwardMetadataDims);
 
         // Publish slots `[0, num_slots)` of a remote stream once its TMA stores are complete, at chunk ends only
@@ -395,16 +498,22 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
         };
 
         // Replay the dispatch: the remote FIFO from entry 0 up, then the local one from `kTop` down, as the
-        // scale-up warps send
+        // scale-up warps send. Once the helper took a local position before this warp, the per-peer counts no
+        // longer match the list, and this warp waits for the peers' done bits instead.
         int stored_num_tokens_recv[kNumScaleupRanksPerLane] = {}, stored_cached_scaleup_tail[kNumScaleupRanksPerLane] = {};
-        for (int i = 0, step = 1; ; i += step) {
-            auto src_token_global_idx = __ldg(token_metadata_at_forward + i * kNumForwardMetadataDims);
-            if (src_token_global_idx < 0 and step > 0) {
-                i = kTop, step = -1;
+        int* const cursor = stream_slots + scaleout_rank_idx;
+        bool skipped = false;
+        for (int i = 0, num_local = -1, next_local = 0; ; ++ i) {
+            auto src_token_global_idx = num_local < 0 ? __ldg(token_metadata_at_forward + i * kNumForwardMetadataDims) : -1;
+            int local_position = -1;
+            if (src_token_global_idx < 0) {
+                num_local = num_local < 0 ? count_local_tokens(token_metadata_at_forward) : num_local;
+                if ((local_position = take_local_position(cursor, num_local)) < 0)
+                    break;
+                skipped |= local_position != next_local, next_local = local_position + 1;
+                i = kTop - local_position;
                 src_token_global_idx = __ldg(token_metadata_at_forward + i * kNumForwardMetadataDims);
             }
-            if (src_token_global_idx < 0)
-                break;
             const auto src_rank_idx = src_token_global_idx / kNumMaxTokensPerRank;
             const auto src_scaleout_rank_idx = src_rank_idx / kNumScaleupRanks;
             const auto src_token_idx = src_token_global_idx % kNumMaxTokensPerRank;
@@ -428,7 +537,8 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
                 bool arrived = true;
                 #pragma unroll
                 for (int j = 0; j < kNumScaleupRanksPerLane; ++ j)
-                    arrived &= not stored_is_scaleup_rank_needed[j] or stored_num_tokens_recv[j] < stored_cached_scaleup_tail[j];
+                    arrived &= not stored_is_scaleup_rank_needed[j] or (skipped ?
+                        (stored_cached_scaleup_tail[j] & kCombineStreamDoneBit) != 0 : stored_num_tokens_recv[j] < stored_cached_scaleup_tail[j]);
                 if (ptx::all(arrived))
                     return true;
 
@@ -493,53 +603,13 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
                 __syncwarp();
                 slot_of_per_channel[src_scaleout_rank_idx] += num_valid_topk;
             } else {
-                // NOTES: we must do deduplicate and only add once from one rank
-                auto reduce_valid_mask = ptx::gather(
-                    ptx::deduplicate(stored_src_scaleup_rank_idx, lane_idx) and stored_src_scaleup_rank_idx >= 0);
-
-                // Calculate the source buffer index
-                int stored_src_buffer_idx = 0;
-                if constexpr (kUseScaleupRankLayout) {
-                    stored_src_buffer_idx = stored_src_scaleup_rank_idx * scaleup_buffer.num_max_tokens_per_rank + stored_src_slot_idx;
-                } else {
-                    const auto src_slot_idx = src_scaleout_rank_idx * kNumMaxTokensPerRank + src_token_idx;
-                    stored_src_buffer_idx = stored_src_slot_idx == -1 ? -1 :
-                        lane_idx * scaleup_buffer.num_max_tokens_per_rank + src_slot_idx;
-                }
-
-                // Reduce, the previous token's store completes before the buffer is overwritten
-                int topk_slot_idx[kNumTokensInScaleupLayout];
-                compute_topk_slots(topk_slot_idx, reduce_valid_mask,
-                                   [=](const int& idx) { return ptx::exchange(stored_src_buffer_idx, idx); });
-                constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, 4>();
-                combine_reduce<kHiddenVec, kUnrollFactor, math::constexpr_ceil_div(kNumTopk, kNumScaleoutRanks)>(
-                    lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()),
-                    /* Get source base */ [=](const int& slot_idx) {
-                        return static_cast<combine_vec_t*>(scaleup_buffer.get_token_buffer(slot_idx, true).get_base_ptr());
-                    },
-                    /* Wait buffer release */ [&]() { wait_last_store(); });
-
-                // Merge topk weights
-                // NOTES: the slot indices must follow the master lane
-                stored_src_buffer_idx = ptx::exchange(
-                    stored_src_buffer_idx, ptx::get_master_lane_idx(ptx::match(stored_src_scaleup_rank_idx)));
-                if (stored_src_scaleup_rank_idx >= 0) {
-                    tma_buffer.get_topk_weights_ptr()[lane_idx] =
-                        scaleup_buffer.get_token_buffer(stored_src_buffer_idx, true).get_topk_weights_ptr()[lane_idx];
-                }
-                ptx::tma_store_fence();
-                __syncwarp();
-
-                // Write into the scale-out send buffer, or the local receive buffer
-                const int slot = slot_of_per_channel[src_scaleout_rank_idx] ++;
+                // Write into the scale-out send buffer, or the local receive buffer at the token's local position
+                const int slot = local_position >= 0 ? local_position : slot_of_per_channel[src_scaleout_rank_idx] ++;
                 const auto dst_buffer = src_scaleout_rank_idx == scaleout_rank_idx ?
                     scaleout_recv_buffer.get_rank_buffer(scaleout_rank_idx) : scaleout_send_buffer.get_rank_buffer(src_scaleout_rank_idx);
-                if (ptx::elect_one_sync()) {
-                    ptx::tma_store_1d(dst_buffer.get_token_buffer(slot).get_base_ptr(), tma_buffer.get_base_ptr(),
-                                      token_layout.get_num_bytes<false>());
-                    ptx::tma_store_commit();
-                }
-                __syncwarp();
+                reduce_token(stored_src_scaleup_rank_idx, stored_src_slot_idx,
+                             src_scaleout_rank_idx * kNumMaxTokensPerRank + src_token_idx,
+                             dst_buffer.get_token_buffer(slot).get_base_ptr(), [&]() { wait_last_store(); });
                 last_dst = src_scaleout_rank_idx, last_slot = slot;
             }
         }
@@ -550,7 +620,15 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
             publish(lane_idx, slot_of_per_channel[lane_idx] | kCombineStreamDoneBit);
         __syncwarp();
 
-        // Clean scaleup tails
+        // Clean scaleup tails, once the helper has read them
+        if constexpr (kHelpReduce) {
+            comm::timeout_while<kNumTimeoutCycles>([&](const bool& is_last_check) {
+                if (is_last_check and ptx::elect_one_sync())
+                    printf("DeepEP combine (helper done) timeout, scale-out: %d, scale-up: %d, channel: %d\n",
+                           scaleout_rank_idx, scaleup_rank_idx, channel_idx);
+                return (ptx::ld_acquire_cta(cursor) & kCombineStreamDoneBit) != 0;
+            });
+        }
         #pragma unroll
         for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
             const auto k = j * 32 + lane_idx;
