@@ -21,17 +21,22 @@
 
 namespace deep_ep::elastic {
 
-// The slots of one (channel, scale-out peer) pair travel in chunks of 12 at fixed slots, one put each
+// The slots of one (channel, scale-out peer) pair travel in chunks at fixed slots, one put each.
+// SM100 is wire-start bound, so it puts 2 tokens at a time four times first, then 6; the others put 12.
 struct CombineChunks {
-    static constexpr int kSize = 12;
-    __device__ __forceinline__ static bool is_end(const int& n) {
-        return n % kSize == 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000
+    static constexpr int kNumSmall = 4, kSmall = 2, kSize = 6;
+#else
+    static constexpr int kNumSmall = 0, kSmall = 12, kSize = 12;
+#endif
+    __device__ __forceinline__ static int size_at(const int& slot) {
+        return slot < kNumSmall * kSmall ? kSmall : kSize;
     }
-    __device__ __forceinline__ static int size_at(const int&) {
-        return kSize;
+    __device__ __forceinline__ static bool is_end(const int& n) {
+        return n <= kNumSmall * kSmall ? n % kSmall == 0 : (n - kNumSmall * kSmall) % kSize == 0;
     }
     __device__ __forceinline__ static int num(const int& n) {
-        return math::ceil_div(n, kSize);
+        return n <= kNumSmall * kSmall ? math::ceil_div(n, kSmall) : kNumSmall + math::ceil_div(n - kNumSmall * kSmall, kSize);
     }
 };
 
