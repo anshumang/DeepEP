@@ -528,10 +528,13 @@ hybrid_unordered_dispatch_impl(
         // Shape of `dst_buffer_slot_idx`: `[kNumChannels, kNumScaleoutRanks, kNumMaxTokensPerChannel, kNumTopk]`
         dst_buffer_slot_idx += channel_idx * (kNumScaleoutRanks * kNumMaxTokensPerChannel * kNumTopk);
 
-        // Linked list index: `[kNumChannels, kNumScaleoutRanks * kNumMaxTokensPerChannel + 1, kNumScaleupRanks]`
+        // Linked list index: `[kNumChannels, kTop + 1, kNumScaleupRanks]`. The forward list and the linked lists
+        // hold two FIFOs each, remote tokens from entry 0 up and local ones from `kTop` down, so that the
+        // combine replays the remote tokens first (see `pack_forward_fifo_tails`)
+        constexpr int kTop = kNumScaleoutRanks * kNumMaxTokensPerChannel;
+        const auto fifo_idx = [=](const bool& is_local, const int& n) { return is_local ? kTop - n : n; };
         const auto transform_linked_list_idx = [=](const int& idx) {
-            constexpr int kNumTokensInLinkedList = kNumMaxTokensPerChannel * kNumScaleoutRanks + 1;
-            return channel_idx * (kNumTokensInLinkedList * kNumScaleupRanks) + idx * kNumScaleupRanks + scaleup_rank_idx;
+            return channel_idx * ((kTop + 1) * kNumScaleupRanks) + idx * kNumScaleupRanks + scaleup_rank_idx;
         };
 
         // Per-lane stream state: arrived slots, forwarded slots, finished, next chunk
@@ -586,8 +589,8 @@ hybrid_unordered_dispatch_impl(
         };
 
         // Forward tokens from scale-out ranks
-        int num_tokens_processed = 0;
-        int stored_scaleup_send_counters[kNumScaleupRanksPerLane] = {};
+        int num_remote_processed = 0, num_local_processed = 0;
+        int stored_remote_counters[kNumScaleupRanksPerLane] = {}, stored_local_counters[kNumScaleupRanksPerLane] = {};
         int recv_scaleout_rank_idx = channel_idx % kNumScaleoutRanks;
         uint32_t wip_mask;
         while ((wip_mask = ptx::gather(stored_tail > stored_old_tail or not stored_finished))) {
@@ -617,6 +620,7 @@ hybrid_unordered_dispatch_impl(
             if (lane_idx == recv_scaleout_rank_idx)
                 stored_old_tail = end_slot_idx;
             const auto recv_buffer = scaleout_recv_buffer.get_rank_buffer(recv_scaleout_rank_idx);
+            const bool is_local = recv_scaleout_rank_idx == scaleout_rank_idx;
             for (int slot_idx = start_slot_idx; slot_idx < end_slot_idx; ++ slot_idx) {
                 // Load the token
                 ptx::tma_store_wait();
@@ -641,11 +645,12 @@ hybrid_unordered_dispatch_impl(
                 for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
                     const auto src_lane_idx = stored_dst_scaleup_rank_idx - j * 32;
                     const bool valid = 0 <= src_lane_idx and src_lane_idx < 32;
-                    const auto exchanged = ptx::exchange(stored_scaleup_send_counters[j], valid ? src_lane_idx : 0);
+                    const auto exchanged = ptx::exchange(is_local ? stored_local_counters[j] : stored_remote_counters[j],
+                                                         valid ? src_lane_idx : 0);
                     linked_list_idx = valid ? exchanged : linked_list_idx;
                 }
                 if (not kReuseSlotIndices and lane_idx < kNumTopk) {
-                    tma_buffer.get_linked_list_idx_ptr()[lane_idx] = transform_linked_list_idx(linked_list_idx);
+                    tma_buffer.get_linked_list_idx_ptr()[lane_idx] = transform_linked_list_idx(fifo_idx(is_local, linked_list_idx));
                     ptx::tma_store_fence();
                 }
                 __syncwarp();
@@ -678,12 +683,16 @@ hybrid_unordered_dispatch_impl(
                 const auto scaleup_send_mask = ptx::reduce_or(
                     stored_dst_scaleup_rank_idx >= 0 ? (mask_t(1) << stored_dst_scaleup_rank_idx) : mask_t(0));
                 #pragma unroll
-                for (int j = 0; j < kNumScaleupRanksPerLane; ++ j)
-                    stored_scaleup_send_counters[j] += (scaleup_send_mask >> (j * 32 + lane_idx)) & 1;
+                for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
+                    const int sent = (scaleup_send_mask >> (j * 32 + lane_idx)) & 1;
+                    stored_local_counters[j] += is_local ? sent : 0;
+                    stored_remote_counters[j] += is_local ? 0 : sent;
+                }
 
                 // Record metadata at forward
                 if constexpr (not kReuseSlotIndices) {
-                    const auto metadata_ptr = token_metadata_at_forward + num_tokens_processed * kNumForwardMetadataDims;
+                    const auto metadata_ptr = token_metadata_at_forward +
+                        fifo_idx(is_local, is_local ? num_local_processed : num_remote_processed) * kNumForwardMetadataDims;
                     if (ptx::elect_one_sync()) {
                         metadata_ptr[0] = tma_buffer.get_src_token_global_idx_ptr()[0];
                         metadata_ptr[1] = slot_idx == (end_slot_idx - 1);
@@ -694,20 +703,23 @@ hybrid_unordered_dispatch_impl(
                         dst_slot_idx_ptr[lane_idx] = stored_dst_slot_idx;
                     }
                 }
-                num_tokens_processed += 1;
+                num_local_processed += is_local, num_remote_processed += not is_local;
                 __syncwarp();
             }
         }
 
         // Ending mark of the forward list, and the linked lists' ending positions
         if constexpr (not kReuseSlotIndices) {
-            if (ptx::elect_one_sync())
-                token_metadata_at_forward[num_tokens_processed * kNumForwardMetadataDims] = -1;
+            if (ptx::elect_one_sync()) {
+                token_metadata_at_forward[num_remote_processed * kNumForwardMetadataDims] = -1;
+                token_metadata_at_forward[(kTop - num_local_processed) * kNumForwardMetadataDims] = -1;
+            }
             const auto tail_ptr = workspace_layout.get_channel_scaleup_tail_ptr(channel_idx, scaleup_rank_idx);
             #pragma unroll
             for (int i = 0; i < kNumScaleupRanksPerLane; ++ i) {
                 if (const auto j = i * 32 + lane_idx; i < (kNumScaleupRanksPerLane - 1) or j < kNumScaleupRanks)
-                    ptx::st_relaxed_sys(gin.get_sym_ptr<ncclTeamTagLsa>(tail_ptr, j), transform_linked_list_idx(stored_scaleup_send_counters[i]));
+                    ptx::st_relaxed_sys(gin.get_sym_ptr<ncclTeamTagLsa>(tail_ptr, j), layout::pack_forward_fifo_tails<kTop>(
+                        stored_remote_counters[i], stored_local_counters[i]));
             }
         }
         __syncwarp();
