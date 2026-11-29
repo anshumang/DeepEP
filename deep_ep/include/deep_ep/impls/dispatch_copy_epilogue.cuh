@@ -238,9 +238,16 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
             #pragma unroll
             for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
                 if (const auto k = j * 32 + lane_idx; j < (kNumScaleupRanksPerLane - 1) or k < kNumScaleupRanks) {
-                    channel_linked_list[
-                        *workspace_layout.get_channel_scaleup_tail_ptr(i, k)
-                    ] = -1;
+                    // An unordered dispatch's tail packs the lengths of two FIFOs (see `pack_forward_fifo_tails`)
+                    const int tail = *workspace_layout.get_channel_scaleup_tail_ptr(i, k);
+                    constexpr int kTop = kNumScaleoutRanks * kNumMaxTokensPerChannel;
+                    const auto list = channel_linked_list + i * (kTop + 1) * kNumScaleupRanks + k;
+                    if (tail >= 0) {
+                        channel_linked_list[tail] = -1;
+                    } else {
+                        list[(tail & 0xffff) * kNumScaleupRanks] = -1;
+                        list[(kTop - ((tail >> 16) & 0x7fff)) * kNumScaleupRanks] = -1;
+                    }
 
                     // Clean for combine usages
                     *workspace_layout.get_channel_scaleup_tail_ptr(i, k) = 0;

@@ -71,6 +71,16 @@ struct BufferLayoutUnordered : BufferLayout<kWithMBarrier> {
     }
 };
 
+// The unordered dispatch records a channel's forward list and per-peer linked lists as two FIFOs in one
+// buffer of `kTop + 1` entries: remote tokens from entry 0 up, local tokens from entry `kTop` down, each
+// ended by -1. The per-peer tail word packs both lengths with bit 31 set, which tells it from the plain
+// list index of the ordered dispatch.
+template <int kTop>
+__forceinline__ __device__ int pack_forward_fifo_tails(const int& num_remote, const int& num_local) {
+    static_assert(kTop < (1 << 15), "The FIFO lengths must fit in 15 bits");
+    return static_cast<int>(0x80000000u | (static_cast<unsigned>(num_local) << 16) | static_cast<unsigned>(num_remote));
+}
+
 }  // namespace deep_ep::elastic::layout
 
 namespace deep_ep::elastic {

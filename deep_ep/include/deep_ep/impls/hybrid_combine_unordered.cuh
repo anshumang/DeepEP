@@ -77,6 +77,9 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
     constexpr bool kDoExpandedSend = not kAllowMultipleReduction and kUseExpandedLayout;
     EP_STATIC_ASSERT(kNumScaleoutRanks <= 32 and kNumTopk <= 32, "One lane per scale-out peer and per top-k selection");
 
+    // The forward list and the linked lists hold two FIFOs, remote tokens from entry 0 up and local ones from `kTop` down
+    constexpr int kTop = kNumScaleoutRanks * kNumMaxTokensPerChannel;
+
     // Combine vector type selection
     using combine_vec_t = typename CombineVecTraits<kNumHiddenBytes>::vec_t;
     constexpr int kHiddenVec = kNumHiddenBytes / sizeof(combine_vec_t);
@@ -174,32 +177,26 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
             __syncwarp();
         };
 
-        // Shape of `channel_linked_list`: `[kNumChannels, kNumMaxTokensPerChannel + 1, kNumScaleupRanks]`
-        // Iterate until all scale-up peers finish. Each list is walked twice, its remote scale-out ranks'
-        // tokens first so that their puts start early, then the local ones; the reduce warps replay the
-        // forward list in the same order.
-        constexpr int kMetadataStride = 2 + kNumTopk;
+        // Shape of `channel_linked_list`: `[kNumChannels, kTop + 1, kNumScaleupRanks]`, two FIFOs per list:
+        // the remote scale-out ranks' tokens from entry 0 up, so that their puts start early, then the
+        // local ones from `kTop` down. The reduce warps replay the forward list in the same order.
+        // Iterate until all scale-up peers finish.
         int dst_scaleup_rank_idx = channel_idx;
-        int stored_ll_idx[kNumScaleupRanksPerLane] = {}, stored_token_idx[kNumScaleupRanksPerLane] = {};
-        bool stored_local_pass[kNumScaleupRanksPerLane] = {};
+        int stored_ll_idx[kNumScaleupRanksPerLane] = {}, stored_ll_step[kNumScaleupRanksPerLane], stored_token_idx[kNumScaleupRanksPerLane];
+        #pragma unroll
+        for (int i = 0; i < kNumScaleupRanksPerLane; ++ i)
+            stored_ll_step[i] = 1;
         while (true) {
-            // Load each list's next token of its pass
+            // Load token indices in the list
             #pragma unroll
             for (int i = 0; i < kNumScaleupRanksPerLane; ++ i) {
                 const auto j = i * 32 + lane_idx;
-                stored_token_idx[i] = -1;
-                while (i < (kNumScaleupRanksPerLane - 1) or j < kNumScaleupRanks) {
-                    stored_token_idx[i] = __ldg(channel_linked_list +
-                        channel_idx * (kNumScaleoutRanks * kNumMaxTokensPerChannel + 1) * kNumScaleupRanks +
-                        stored_ll_idx[i] * kNumScaleupRanks + j);
-                    if (stored_token_idx[i] < 0 and not stored_local_pass[i]) {
-                        stored_local_pass[i] = true, stored_ll_idx[i] = 0;
-                        continue;
-                    }
-                    if (stored_token_idx[i] < 0 or stored_local_pass[i] ==
-                        (__ldg(src_metadata + stored_token_idx[i] * kMetadataStride) / (kNumMaxTokensPerRank * kNumScaleupRanks) == scaleout_rank_idx))
-                        break;
-                    ++ stored_ll_idx[i];
+                const bool valid = i < (kNumScaleupRanksPerLane - 1) or j < kNumScaleupRanks;
+                const auto list = channel_linked_list + channel_idx * (kTop + 1) * kNumScaleupRanks + j;
+                stored_token_idx[i] = valid ? __ldg(list + stored_ll_idx[i] * kNumScaleupRanks) : -1;
+                if (stored_token_idx[i] < 0 and stored_ll_step[i] > 0) {
+                    stored_ll_idx[i] = kTop, stored_ll_step[i] = -1;
+                    stored_token_idx[i] = valid ? __ldg(list + kTop * kNumScaleupRanks) : -1;
                 }
             }
             __syncwarp();
@@ -236,6 +233,7 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
                 token_idx = ptx::exchange(token_idx, dst_scaleup_rank_idx % 32);
 
                 // Get source metadata and decide the destination buffer
+                constexpr int kMetadataStride = 2 + kNumTopk;
                 const auto src_global_token_idx = __ldg(src_metadata + token_idx * kMetadataStride + 0);
                 const auto src_token_idx = src_global_token_idx % kNumMaxTokensPerRank;
                 const auto src_scaleout_rank_idx = src_global_token_idx / (kNumMaxTokensPerRank * kNumScaleupRanks);
@@ -355,7 +353,7 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
             // Move linked list
             #pragma unroll
             for (int i = 0; i < kNumScaleupRanksPerLane; ++ i)
-                stored_ll_idx[i] += (stored_token_idx[i] >= 0);
+                stored_ll_idx[i] += stored_token_idx[i] >= 0 ? stored_ll_step[i] : 0;
         }
 
         // Update for the unissued ones
@@ -370,9 +368,9 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
         scaleout_recv_buffer = scaleout_recv_buffer.get_channel_buffer<kNumSlotsPerChannel>(channel_idx);
         int slot_of_per_channel[kNumScaleoutRanks] = {};
 
-        // Shape of `token_metadata_at_forward`: `[kNumChannels, kNumScaleoutRanks * kNumMaxTokensPerChannel + 1, kNumForwardMetadataDims]`
+        // Shape of `token_metadata_at_forward`: `[kNumChannels, kTop + 1, kNumForwardMetadataDims]`
         constexpr int kNumForwardMetadataDims = 2 + kNumTopk * 2;
-        token_metadata_at_forward += channel_idx * ((kNumScaleoutRanks * kNumMaxTokensPerChannel + 1) * kNumForwardMetadataDims);
+        token_metadata_at_forward += channel_idx * ((kTop + 1) * kNumForwardMetadataDims);
 
         // Publish slots `[0, num_slots)` of a remote stream once its TMA stores are complete, at chunk ends only
         // NOTES: called by one lane, after it waited for its stores
@@ -391,19 +389,20 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
             __syncwarp();
         };
 
-        // Replay the dispatch in two passes, remote scale-out ranks first, as the scale-up warps send
+        // Replay the dispatch: the remote FIFO from entry 0 up, then the local one from `kTop` down, as the
+        // scale-up warps send
         int stored_num_tokens_recv[kNumScaleupRanksPerLane] = {}, stored_cached_scaleup_tail[kNumScaleupRanksPerLane] = {};
-        for (int i = 0, pass = 0; pass < 2; ++ i) {
-            const auto src_token_global_idx = __ldg(token_metadata_at_forward + i * kNumForwardMetadataDims);
+        for (int i = 0, step = 1; ; i += step) {
+            auto src_token_global_idx = __ldg(token_metadata_at_forward + i * kNumForwardMetadataDims);
+            if (src_token_global_idx < 0 and step > 0) {
+                i = kTop, step = -1;
+                src_token_global_idx = __ldg(token_metadata_at_forward + i * kNumForwardMetadataDims);
+            }
+            if (src_token_global_idx < 0)
+                break;
             const auto src_rank_idx = src_token_global_idx / kNumMaxTokensPerRank;
             const auto src_scaleout_rank_idx = src_rank_idx / kNumScaleupRanks;
             const auto src_token_idx = src_token_global_idx % kNumMaxTokensPerRank;
-            if (src_token_global_idx < 0) {
-                i = -1, ++ pass;
-                continue;
-            }
-            if ((pass == 1) != (src_scaleout_rank_idx == scaleout_rank_idx))
-                continue;
             auto stored_src_scaleup_rank_idx = lane_idx < kNumTopk ?
                 __ldg(token_metadata_at_forward + i * kNumForwardMetadataDims + 2 + lane_idx) : -1;
             auto stored_src_slot_idx = lane_idx < kNumTopk ?
