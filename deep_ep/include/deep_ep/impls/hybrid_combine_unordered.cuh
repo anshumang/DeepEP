@@ -82,12 +82,8 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
     constexpr int kTop = kNumScaleoutRanks * kNumMaxTokensPerChannel;
     constexpr int kNumForwardMetadataDims = 2 + kNumTopk * 2;
 
-    // On SM90, a scale-up warp that has sent all its tokens helps the reduce warp of its channel with the local ones
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    // A scale-up warp that has sent all its tokens helps the reduce warp of its channel with the local ones
     constexpr bool kHelpReduce = kAllowMultipleReduction;
-#else
-    constexpr bool kHelpReduce = false;
-#endif
 
     // Combine vector type selection
     using combine_vec_t = typename CombineVecTraits<kNumHiddenBytes>::vec_t;
