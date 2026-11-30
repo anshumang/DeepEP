@@ -21,9 +21,15 @@
 
 namespace deep_ep::elastic {
 
-// The slots of one (channel, scale-out peer) pair travel in chunks of 12 at fixed slots, one put each
+// The slots of one (channel, scale-out peer) pair travel in chunks of 12 at fixed slots, one put each.
+// SM100 above 2 scale-out ranks puts 6, PR 42's batch on SM100.
+template <int kNumScaleoutRanks>
 struct CombineChunks {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000
+    static constexpr int kSize = kNumScaleoutRanks > 2 ? 6 : 12;
+#else
     static constexpr int kSize = 12;
+#endif
     __device__ __forceinline__ static bool is_end(const int& n) {
         return n % kSize == 0;
     }
@@ -87,6 +93,7 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
 
     // Combine vector type selection
     using combine_vec_t = typename CombineVecTraits<kNumHiddenBytes>::vec_t;
+    using chunks = CombineChunks<kNumScaleoutRanks>;
     constexpr int kHiddenVec = kNumHiddenBytes / sizeof(combine_vec_t);
 
     // Workspaces
@@ -474,7 +481,7 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
         // Publish slots `[0, num_slots)` of a remote stream once its TMA stores are complete, at chunk ends only
         // NOTES: called by one lane, after it waited for its stores
         const auto publish = [&](const int& dst, const int& num_slots) {
-            if (dst != scaleout_rank_idx and (CombineChunks::is_end(num_slots) or (num_slots & kCombineStreamDoneBit))) {
+            if (dst != scaleout_rank_idx and (chunks::is_end(num_slots) or (num_slots & kCombineStreamDoneBit))) {
                 __threadfence();
                 ptx::st_release_cta(stream_slots + dst, num_slots);
             }
@@ -658,7 +665,7 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
             }
             #pragma unroll
             for (int r = 0; r < kNumScaleoutRanks; ++ r)
-                num_expected_puts += CombineChunks::num(ptx::reduce_add(num_slots_per_rank[r]));
+                num_expected_puts += chunks::num(ptx::reduce_add(num_slots_per_rank[r]));
         }
         __syncwarp();
 
@@ -691,11 +698,11 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
                     const int written = ptx::ld_acquire_cta(written_slots + s);
                     const int end = written & ~kCombineStreamDoneBit;
                     const bool done = written & kCombineStreamDoneBit;
-                    while (start + CombineChunks::size_at(start) <= end or (done and start < end)) {
+                    while (start + chunks::size_at(start) <= end or (done and start < end)) {
                         if (pending_stream >= 0)
                             put(false);
                         pending_stream = s, pending_start = start;
-                        pending_end = start = std::min(start + CombineChunks::size_at(start), end);
+                        pending_end = start = std::min(start + chunks::size_at(start), end);
                     }
                     posted_slots[s] = done and start == end ? -1 : start;
                     num_open_streams -= posted_slots[s] < 0;
