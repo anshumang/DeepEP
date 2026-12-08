@@ -299,30 +299,30 @@ __forceinline__ __device__ void red_add(const int64_t* ptr, const int64_t& value
 }
 
 __forceinline__ __device__ void red_add_rel_sys(const int* ptr, const int& value) {
-    asm volatile("red.release.sys.global.add.s32 [%0], %1;" :: "l"(ptr), "r"(value));
+    asm volatile("red.release.sys.global.add.s32 [%0], %1;" :: "l"(ptr), "r"(value) : "memory");
 }
 
 __forceinline__ __device__ void red_add_rel_sys(const int64_t* ptr, const int64_t& value) {
-    asm volatile("red.release.sys.global.add.u64 [%0], %1;" :: "l"(ptr), "l"(value));
+    asm volatile("red.release.sys.global.add.u64 [%0], %1;" :: "l"(ptr), "l"(value) : "memory");
 }
 
 __forceinline__ __device__ void red_add_rel_gpu(const int* ptr, const int& value) {
-    asm volatile("red.release.gpu.global.add.s32 [%0], %1;" :: "l"(ptr), "r"(value));
+    asm volatile("red.release.gpu.global.add.s32 [%0], %1;" :: "l"(ptr), "r"(value) : "memory");
 }
 
 __forceinline__ __device__ void red_add_rel_gpu(const int64_t* ptr, const int64_t& value) {
-    asm volatile("red.release.gpu.global.add.u64 [%0], %1;" :: "l"(ptr), "l"(value));
+    asm volatile("red.release.gpu.global.add.u64 [%0], %1;" :: "l"(ptr), "l"(value) : "memory");
 }
 
 template <typename dtype_t>
 __forceinline__ __device__ dtype_t ld_acquire_sys(const dtype_t* ptr) {
     if constexpr (sizeof(dtype_t) == 4) {
         uint32_t value;
-        asm volatile("ld.acquire.sys.L1::no_allocate.global.u32 %0, [%1];" : "=r"(value) : "l"(ptr));
+        asm volatile("ld.acquire.sys.L1::no_allocate.global.u32 %0, [%1];" : "=r"(value) : "l"(ptr) : "memory");
         return reinterpret_cast<const dtype_t&>(value);
     } else if constexpr (sizeof(dtype_t) == 8) {
         uint64_t value;
-        asm volatile("ld.acquire.sys.L1::no_allocate.global.u64 %0, [%1];" : "=l"(value) : "l"(ptr));
+        asm volatile("ld.acquire.sys.L1::no_allocate.global.u64 %0, [%1];" : "=l"(value) : "l"(ptr) : "memory");
         return reinterpret_cast<const dtype_t&>(value);
     } else {
         EP_STATIC_ASSERT(sizeof(dtype_t) == 4 or sizeof(dtype_t) == 8, "Invalid data type length");
@@ -346,10 +346,10 @@ template <typename dtype_t>
 __forceinline__ __device__ void st_release_sys(void* ptr, dtype_t value) {
     if constexpr (sizeof(dtype_t) == 4) {
         uint32_t int_value = reinterpret_cast<const uint32_t&>(value);
-        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(int_value));
+        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(int_value) : "memory");
     } else if constexpr (sizeof(dtype_t) == 8) {
         uint64_t int_value = reinterpret_cast<const uint64_t&>(value);
-        asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(int_value));
+        asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(int_value) : "memory");
     } else {
         EP_STATIC_ASSERT(sizeof(dtype_t) == 4 or sizeof(dtype_t) == 8, "Invalid data type length");
     }
@@ -359,11 +359,11 @@ template <typename dtype_t>
 __forceinline__ __device__ dtype_t ld_acquire_cta(const dtype_t* ptr) {
     if constexpr (sizeof(dtype_t) == 4) {
         uint32_t value;
-        asm volatile("ld.acquire.cta.u32 %0, [%1];" : "=r"(value) : "l"(ptr));
+        asm volatile("ld.acquire.cta.u32 %0, [%1];" : "=r"(value) : "l"(ptr) : "memory");
         return reinterpret_cast<const dtype_t&>(value);
     } else if constexpr (sizeof(dtype_t) == 8) {
         uint64_t value;
-        asm volatile("ld.acquire.cta.u64 %0, [%1];" : "=l"(value) : "l"(ptr));
+        asm volatile("ld.acquire.cta.u64 %0, [%1];" : "=l"(value) : "l"(ptr) : "memory");
         return reinterpret_cast<const dtype_t&>(value);
     } else {
         EP_STATIC_ASSERT(sizeof(dtype_t) == 4 or sizeof(dtype_t) == 8, "Invalid data type length");
@@ -374,10 +374,10 @@ template <typename dtype_t>
 __forceinline__ __device__ void st_release_cta(void* ptr, dtype_t value) {
     if constexpr (sizeof(dtype_t) == 4) {
         uint32_t int_value = reinterpret_cast<const uint32_t&>(value);
-        asm volatile("st.release.cta.u32 [%0], %1;" :: "l"(ptr), "r"(int_value));
+        asm volatile("st.release.cta.u32 [%0], %1;" :: "l"(ptr), "r"(int_value) : "memory");
     } else if constexpr (sizeof(dtype_t) == 8) {
         uint64_t int_value = reinterpret_cast<const uint64_t&>(value);
-        asm volatile("st.release.cta.u64 [%0], %1;" :: "l"(ptr), "l"(int_value));
+        asm volatile("st.release.cta.u64 [%0], %1;" :: "l"(ptr), "l"(int_value) : "memory");
     } else {
         EP_STATIC_ASSERT(sizeof(dtype_t) == 4 or sizeof(dtype_t) == 8, "Invalid data type length");
     }
