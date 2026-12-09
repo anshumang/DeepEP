@@ -82,6 +82,11 @@ public:
         if (int num_topk_idx_bits = get_env("EP_NUM_TOPK_IDX_BITS", 0); num_topk_idx_bits != 0)
             flags += fmt::format(" -DEP_NUM_TOPK_IDX_BITS={}", num_topk_idx_bits);
 
+        // DO NOT MERGE (delay injection testing): EP_JIT_EXTRA_FLAGS is appended verbatim, e.g.
+        // "-DEP_DELAY_INJECT_NS=20000"; the JIT cache keys on the flags, so every setting compiles its own cubins
+        if (const auto extra = get_env<std::string>("EP_JIT_EXTRA_FLAGS"); not extra.empty())
+            flags += " " + extra;
+
         // Different configurations have different compute power, so combine's
         // batching is adjusted accordingly: sweeps found 12 on SM90 (flat from 6 up),
         // 6 on SM100 (the only interior optimum) and 12 on SM103.

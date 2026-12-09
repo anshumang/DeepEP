@@ -12,6 +12,7 @@
 // THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 #include <deep_ep/common/compiled.cuh>
+#include <deep_ep/common/delay_inject.cuh>
 #include <deep_ep/common/diag.cuh>
 #include <deep_ep/common/layout.cuh>
 #include <deep_ep/common/layout_unordered.cuh>
@@ -79,9 +80,12 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
 
     // The unordered dispatch does not end in a scale-up barrier: each peer's forward warps add to a done counter here
     // once their stores are complete, and the epilogue waits per peer before reading that peer's segment
+    // DO NOT MERGE: EP_DELAY_BREAK=1 skips the waits (positive control); the token order stays the same
     constexpr bool kWaitDispatchDone = kNumScaleoutRanks > 1 and kNumScaleupRanks > 1;
+    constexpr bool kDoWait = kWaitDispatchDone and delay_inject::kBreak != 1;
     const auto workspace_layout = layout::WorkspaceLayoutUnordered(workspace, kNumScaleoutRanks, kNumScaleupRanks, kNumExperts);
     int done_target = 0;
+    delay_inject::maybe_delay(delay_inject::kEpilogueStart, threadIdx.x / 32);
     if constexpr (kWaitDispatchDone)
         done_target = *workspace_layout.get_dispatch_done_target_ptr();
     const auto wait_peer_done = [&](const int& peer_idx) __attribute__((always_inline)) {
@@ -132,12 +136,13 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
             current_rank_end = ptx::exchange(stored_psum_num_recv_tokens, stored_lane_idx);
         }
         if (kWaitDispatchDone and current_rank_idx != waited_rank_idx) {
-            if (lane_idx == 0)
+            if (kDoWait and lane_idx == 0)
                 wait_peer_done(current_rank_idx);
             __syncwarp();
             fence_proxy_async_global();
             waited_rank_idx = current_rank_idx;
         }
+        delay_inject::maybe_delay(delay_inject::kEpilogueRead, global_warp_idx, i);
         const auto buffer_token = scaleup_buffer.get_rank_buffer(current_rank_idx).get_token_buffer(i - current_rank_start);
 
         // Wait buffer releases
@@ -291,7 +296,7 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
     // Or you can understand it as writing the tail at once
     if constexpr (kDoCreateLinkedList) {
         constexpr int kNumScaleupRanksPerLane = math::constexpr_ceil_div(kNumScaleupRanks, 32);
-        if (kWaitDispatchDone and global_warp_idx < kNumChannels) {
+        if (kDoWait and global_warp_idx < kNumChannels) {
             for (int j = lane_idx; j < kNumScaleupRanks; j += 32)
                 wait_peer_done(j);
             __syncwarp();

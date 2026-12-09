@@ -13,6 +13,7 @@
 
 #include <deep_ep/common/comm_unordered.cuh>
 #include <deep_ep/common/compiled.cuh>
+#include <deep_ep/common/delay_inject.cuh>
 #include <deep_ep/common/diag_gin.cuh>
 #include <deep_ep/common/exception.cuh>
 #include <deep_ep/common/gin_resource_alloc_unordered.cuh>
@@ -867,6 +868,7 @@ hybrid_unordered_dispatch_impl(
                 ptx::mbarrier_wait_and_flip_phase(mbarrier_ptr, phase);
             }
             __syncwarp();
+            delay_inject::maybe_delay(delay_inject::kSenderStore, channel_idx, lane_idx);
             if (stored_dst_slot_idx >= 0 and stored_dst_scaleout_rank_idx != scaleout_rank_idx) {
                 auto send_ch = scaleout_send_buffer.get_rank_buffer(stored_dst_scaleout_rank_idx)
                                    .get_channel_buffer<kNumSlotsPerChannel>(channel_idx);
@@ -1157,6 +1159,7 @@ hybrid_unordered_dispatch_impl(
                 __syncwarp();
 
                 // Issue TMAs
+                delay_inject::maybe_delay(delay_inject::kForwardStore, stored_dst_scaleup_rank_idx, lane_idx);
                 if (stored_dst_slot_idx >= 0) {
                     const auto dst_ptr = gin.get_sym_ptr<ncclTeamTagLsa>(
                         scaleup_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(),
@@ -1255,11 +1258,19 @@ hybrid_unordered_dispatch_impl(
     }
 
     if constexpr (kNumScaleupRanks > 1) {
+        // DO NOT MERGE: EP_DELAY_BREAK=2 releases the done counters before the stores complete (positive control)
+        if constexpr (delay_inject::kBreak == 2) {
+            if (thread_idx < kNumScaleupRanks)
+                ptx::red_add_rel_sys(gin.get_sym_ptr<ncclTeamTagLsa>(
+                    workspace_layout.get_dispatch_done_counter_ptr(scaleup_rank_idx), thread_idx), kNumChannelsPerSM);
+        }
+        delay_inject::maybe_delay(delay_inject::kExitStores, thread_idx / 32);
         ptx::tma_store_commit();
         ptx::tma_store_wait();
         __syncthreads();
         EP_STATIC_ASSERT(kNumScaleupRanks <= kNumThreads, "Insufficient threads");
-        if (thread_idx < kNumScaleupRanks) {
+        if (delay_inject::kBreak != 2 and thread_idx < kNumScaleupRanks) {
+            delay_inject::maybe_delay(delay_inject::kDoneAdd, thread_idx);
             ptx::red_add_rel_sys(gin.get_sym_ptr<ncclTeamTagLsa>(
                 workspace_layout.get_dispatch_done_counter_ptr(scaleup_rank_idx), thread_idx), kNumChannelsPerSM);
         }
@@ -1268,6 +1279,7 @@ hybrid_unordered_dispatch_impl(
             const auto exit_counter_ptr = workspace_layout.get_dispatch_exit_counter_ptr();
             if (atomicAdd(exit_counter_ptr, 1) == kNumSMs - 1) {
                 __threadfence();
+                delay_inject::maybe_delay(delay_inject::kLastSm);
                 if constexpr (not kReuseSlotIndices) {
                     #pragma unroll
                     for (int i = 0; i < kNumScaleupRanks; ++ i)
