@@ -172,10 +172,11 @@ hybrid_unordered_combine_impl(nv_bfloat16* x,
         kNumChannels * (kNumMaxTokensPerChannel * (kAllowMultipleReduction ? 1 : kNumTopk)),
         scaleout_recv_buffer.get_buffer_end_ptr());
 
-    // Init TMA for scale-up and forward warps
+    // Init TMA for scale-up and forward warps. The proxy warp has no TMA buffer of its own (its index is
+    // clamped to 0 above) and must not init warp 0's mbarrier a second time.
     ptx::arrival_phase phase = 0;
     const auto mbarrier_ptr = tma_buffer.get_mbarrier_ptr();
-    if (ptx::elect_one_sync())
+    if (warp_idx < kNumDataWarps and ptx::elect_one_sync())
         ptx::mbarrier_init_with_fence(mbarrier_ptr, 1);
     __syncwarp();
 
