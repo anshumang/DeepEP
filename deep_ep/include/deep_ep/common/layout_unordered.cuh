@@ -126,7 +126,7 @@ struct WorkspaceLayoutUnordered : WorkspaceLayout {
     }
 
     __forceinline__ __device__ __host__ int* get_dispatch_entry_flag_ptr() const {
-        return get_agrs_session_signal_ptr(0) + kNumMaxRanks;
+        return math::advance_ptr<int>(get_dispatch_done_counter_ptr(0), kNumMaxRanks * sizeof(int));
     }
 };
 
