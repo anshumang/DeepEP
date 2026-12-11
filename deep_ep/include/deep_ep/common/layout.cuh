@@ -80,6 +80,9 @@ struct WorkspaceLayout {
         // Unordered dispatch: the exit counter and the done target, then one done counter per scale-up peer
         num_bytes += kNumDispatchDoneHeaderBytes + kNumMaxRanks * sizeof(int);
 
+        // Byte range [lo, hi) of `buffer` that the last unordered dispatch used as its GIN put source
+        num_bytes += 2 * sizeof(int64_t);
+
         return num_bytes;
     }
 
@@ -190,6 +193,11 @@ struct WorkspaceLayout {
 
     __forceinline__ __device__ __host__ int* get_dispatch_done_counter_ptr(const int& scaleup_rank_idx) const {
         return math::advance_ptr<int>(get_dispatch_exit_counter_ptr(), kNumDispatchDoneHeaderBytes) + scaleup_rank_idx;
+    }
+
+    // Offsets [lo, hi) into `buffer` of the region the last unordered dispatch put from (its scale-out send buffer)
+    __forceinline__ __device__ __host__ int64_t* get_dispatch_put_src_range_ptr() const {
+        return math::advance_ptr<int64_t>(get_dispatch_done_counter_ptr(0), kNumMaxRanks * sizeof(int));
     }
 };
 

@@ -161,6 +161,11 @@ pp_send_impl(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t nccl_window,
             // TODO: is this signal highly optimized?
             ncclGin_SignalInc(static_cast<ncclGinSignal_t>(local_idx_in_dst + kNumRanks)));
         *send_count_ptr += 1;
+
+        // This put is not flushed before exit: mark the whole buffer as a possible put source, so the next unordered
+        // dispatch takes its entry flush before it writes into `buffer`
+        const auto put_src_range = workspace_layout.get_dispatch_put_src_range_ptr();
+        put_src_range[0] = 0, put_src_range[1] = 0x7fffffffffffffffll;
     }
 }
 
